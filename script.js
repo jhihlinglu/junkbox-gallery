@@ -54,6 +54,8 @@ const lightbox = document.getElementById('lightbox');
 const lightboxContent = document.getElementById('lightbox-content');
 const lightboxCloseBtn = document.getElementById('lightbox-close');
 
+const toast = document.getElementById('toast');
+
 // ---------------------------------------------------------------------
 // Small utils
 // ---------------------------------------------------------------------
@@ -77,6 +79,16 @@ function kindFromName(name) {
 
 function idForFile(file) {
   return `${file.webkitRelativePath || file.name}__${file.size}__${file.lastModified}`;
+}
+
+let toastTimer = null;
+function showToast(html, ms = 8000) {
+  toast.innerHTML = html;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toast.hidden = true;
+  }, ms);
 }
 
 // ---------------------------------------------------------------------
@@ -285,7 +297,17 @@ async function pickFolder() {
       const files = await readDirectoryHandle(dirHandle);
       handleFiles(files);
     } catch (err) {
-      if (err.name !== 'AbortError') console.error(err);
+      if (err.name === 'AbortError') {
+        // 使用者自己取消選取，不算錯誤
+      } else if (err.name === 'SecurityError') {
+        showToast(
+          '瀏覽器在 <code>file://</code> 底下封鎖了資料夾選取功能。' +
+            '請改用本機伺服器開啟本頁面（詳見 README），例如：<code>python3 -m http.server 8080</code>',
+        );
+      } else {
+        console.error(err);
+        showToast('選取資料夾時發生錯誤，詳情請查看瀏覽器主控台（console）。');
+      }
     }
     return;
   }
