@@ -212,13 +212,59 @@ function placeIfNeeded(item) {
   const bpName = currentBpName();
   if (!state.layouts[bpName][item.id]) autoPlace(item, bpName);
   item.placed = true;
-  renderItem(item);
-  updateGalleryHeight();
+  if (item.kind === 'video') lazyObserver.observe(item.el); // only decode/play once actually near the viewport
+  if (showFavoritesOnly) {
+    computeFavoritesLayout();
+    renderAll();
+  } else {
+    renderItem(item);
+    updateGalleryHeight();
+  }
+}
+
+// Temporary pack (not persisted) used only while the favorites tab is
+// active, so favorited items always start from the top-left regardless of
+// where they sit in the normal manual layout.
+let favLayout = {};
+
+function computeFavoritesLayout() {
+  favLayout = {};
+  const bpName = currentBpName();
+  const bp = BREAKPOINTS.find((b) => b.name === bpName);
+  const heights = new Array(bp.cols).fill(0);
+  const containerWidth = gallery.clientWidth || 1;
+
+  const ids = state.favorites.filter((id) => {
+    const item = mediaItems.get(id);
+    return item && item.aspectRatio != null && (!searchQuery || item.name.toLowerCase().includes(searchQuery));
+  });
+
+  for (const id of ids) {
+    const item = mediaItems.get(id);
+    let colIdx = 0;
+    for (let i = 1; i < heights.length; i++) if (heights[i] < heights[colIdx]) colIdx = i;
+
+    const leftFrac = colIdx / bp.cols;
+    const widthFrac = 1 / bp.cols;
+    const entry = { leftFrac, top: heights[colIdx], widthFrac };
+    favLayout[id] = entry;
+
+    const box = computeVisualBox(entry, item.aspectRatio, containerWidth);
+    heights[colIdx] = box.top + box.height + GAP;
+  }
+}
+
+/** Layout entry actually driving an item's on-screen box right now — the
+ *  temporary favorites pack while that tab is active, otherwise the
+ *  persisted per-breakpoint layout. Drag/resize must both read and mutate
+ *  this same entry or their changes get discarded on the next re-render. */
+function activeLayoutEntry(item) {
+  const bpName = currentBpName();
+  return showFavoritesOnly ? favLayout[item.id] : state.layouts[bpName][item.id];
 }
 
 function renderItem(item) {
-  const bpName = currentBpName();
-  const entry = state.layouts[bpName][item.id];
+  const entry = activeLayoutEntry(item);
   if (!entry || item.aspectRatio == null) return;
   const containerWidth = gallery.clientWidth || 1;
   const box = computeVisualBox(entry, item.aspectRatio, containerWidth);
@@ -243,11 +289,12 @@ function renderAll() {
 function updateGalleryHeight() {
   const bpName = currentBpName();
   const containerWidth = gallery.clientWidth || 1;
+  const layout = showFavoritesOnly ? favLayout : state.layouts[bpName];
   let maxBottom = 0;
-  for (const id in state.layouts[bpName]) {
+  for (const id in layout) {
     const item = mediaItems.get(id);
     if (!item || !item.placed) continue;
-    const box = computeVisualBox(state.layouts[bpName][id], item.aspectRatio, containerWidth);
+    const box = computeVisualBox(layout[id], item.aspectRatio, containerWidth);
     maxBottom = Math.max(maxBottom, box.top + box.height);
   }
   gallery.style.height = mediaItems.size ? `${maxBottom + GAP + 24}px` : '';
@@ -267,6 +314,7 @@ function handleResize() {
       item.placed = true;
     }
   }
+  if (showFavoritesOnly) computeFavoritesLayout();
   renderAll();
 }
 
@@ -331,13 +379,73 @@ function handleFiles(files) {
 // DOM item creation
 // ---------------------------------------------------------------------
 
+// Firing every img/video src assignment at once floods the browser's
+// decode pipeline on large folders — later items queue up and never get
+// a chance to paint (they just sit black) until something forces a
+// repaint. Capping concurrency lets every item finish decoding in turn.
+const MAX_CONCURRENT_LOADS = 6;
+let activeLoads = 0;
+const loadQueue = [];
+
+function queueLoad(start) {
+  loadQueue.push(start);
+  pumpLoadQueue();
+}
+
+function pumpLoadQueue() {
+  while (activeLoads < MAX_CONCURRENT_LOADS && loadQueue.length) {
+    const start = loadQueue.shift();
+    activeLoads++;
+    start();
+  }
+}
+
+function freeLoadSlot() {
+  activeLoads--;
+  pumpLoadQueue();
+}
+
+// Safari caps how many <video> elements can hold a live decoder at once
+// (a handful — nowhere near "80 videos in a folder"). Once that cap is
+// hit, further videos never get a decoder and stay permanently black.
+// So a video keeps its `src` attached only while it's the active/visible
+// one; everything else falls back to a captured poster frame and has its
+// decoder released, freeing capacity for whatever scrolls into view next.
+function capturePoster(videoEl) {
+  try {
+    if (!videoEl.videoWidth || !videoEl.videoHeight) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = videoEl.videoWidth;
+    canvas.height = videoEl.videoHeight;
+    canvas.getContext('2d').drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+    videoEl.poster = canvas.toDataURL('image/jpeg', 0.7);
+  } catch {
+    // decode/security failure — leave without a poster, non-fatal
+  }
+}
+
+function ensureVideoSrc(item) {
+  if (!item.mediaEl.getAttribute('src')) item.mediaEl.src = item.url;
+}
+
+function releaseVideoSrc(item) {
+  item.mediaEl.removeAttribute('src');
+  item.mediaEl.load();
+}
+
 const lazyObserver = new IntersectionObserver(
   (entries) => {
     for (const entry of entries) {
       const item = mediaItems.get(entry.target.dataset.id);
       if (!item || item.kind !== 'video') continue;
-      if (entry.isIntersecting) item.mediaEl.play().catch(() => {});
-      else item.mediaEl.pause();
+      item.isVisible = entry.isIntersecting;
+      if (entry.isIntersecting) {
+        ensureVideoSrc(item);
+        item.mediaEl.play().catch(() => {});
+      } else {
+        item.mediaEl.pause();
+        if (item.posterReady) releaseVideoSrc(item);
+      }
     }
   },
   { rootMargin: '300px' },
@@ -369,6 +477,8 @@ function createItem(file) {
     el: node,
     mediaEl: null,
     placed: false,
+    isVisible: false,
+    posterReady: false,
   };
   mediaItems.set(id, item);
 
@@ -376,34 +486,67 @@ function createItem(file) {
   if (kind === 'image') {
     mediaEl = document.createElement('img');
     mediaEl.alt = file.name;
-    mediaEl.src = url; // local blob URL — instant, no network cost, safe to load eagerly
+    mediaEl.decoding = 'async';
     mediaEl.addEventListener(
       'load',
       () => {
         item.aspectRatio = mediaEl.naturalWidth / mediaEl.naturalHeight || 1;
         placeIfNeeded(item);
+        freeLoadSlot();
       },
       { once: true },
     );
+    mediaEl.addEventListener('error', freeLoadSlot, { once: true });
+    queueLoad(() => {
+      mediaEl.src = url; // local blob URL — instant, no network cost
+    });
   } else {
     mediaEl = document.createElement('video');
     mediaEl.muted = true;
     mediaEl.loop = true;
     mediaEl.playsInline = true;
     mediaEl.preload = 'metadata'; // cheap: just reads header, doesn't download/decode the video
-    mediaEl.src = url;
+
+    let posterTimer;
+    let posterSettled = false;
+    const settlePoster = () => {
+      if (posterSettled) return;
+      posterSettled = true;
+      clearTimeout(posterTimer);
+      capturePoster(mediaEl);
+      item.posterReady = true;
+      // keeps the decoder attached only if this item is currently on screen —
+      // everything else releases it (falls back to the poster frame) so
+      // Safari's per-page decoder cap doesn't get exhausted on large folders
+      if (!item.isVisible) releaseVideoSrc(item);
+      freeLoadSlot();
+    };
+    posterTimer = setTimeout(settlePoster, 8000); // corrupt/odd file: don't stall the load queue forever
+
     mediaEl.addEventListener(
       'loadedmetadata',
       () => {
         item.aspectRatio = mediaEl.videoWidth / mediaEl.videoHeight || 16 / 9;
         placeIfNeeded(item);
+        // preload='metadata' guarantees no decoded frame yet — nudge the
+        // playhead so the browser is forced to decode+paint one
+        try {
+          mediaEl.currentTime = Math.min(0.1, mediaEl.duration || 0.1);
+        } catch {
+          /* some codecs reject an early seek — the 8s timeout covers it */
+        }
       },
       { once: true },
     );
+    mediaEl.addEventListener('loadeddata', settlePoster, { once: true }); // frame available without needing the seek to finish
+    mediaEl.addEventListener('seeked', settlePoster, { once: true });
+    mediaEl.addEventListener('error', settlePoster, { once: true });
+    queueLoad(() => {
+      mediaEl.src = url;
+    });
   }
   item.mediaEl = mediaEl;
   mediaWrap.appendChild(mediaEl);
-  lazyObserver.observe(node); // only actually decode/play video once it's near the viewport
 
   const isPinned = state.favorites.includes(id);
   pinBtn.classList.toggle('pinned', isPinned);
@@ -466,8 +609,7 @@ function onDragEnd() {
 
   if (moved) {
     const containerWidth = gallery.clientWidth || 1;
-    const bpName = currentBpName();
-    const entry = state.layouts[bpName][item.id];
+    const entry = activeLayoutEntry(item);
     const leftPx = parseFloat(item.el.style.left);
     const topPx = parseFloat(item.el.style.top);
     entry.leftFrac = clamp(visualLeftToFrac(leftPx, containerWidth), 0, 1 - entry.widthFrac);
@@ -502,8 +644,7 @@ function startResize(e, item) {
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', onUp);
     const containerWidth = gallery.clientWidth || 1;
-    const bpName = currentBpName();
-    const entry = state.layouts[bpName][item.id];
+    const entry = activeLayoutEntry(item);
     const widthPx = parseFloat(item.el.style.width);
     entry.widthFrac = clamp(visualWidthToFrac(widthPx, containerWidth), 0.08, 1);
     if (entry.leftFrac + entry.widthFrac > 1) entry.leftFrac = Math.max(0, 1 - entry.widthFrac);
@@ -535,12 +676,18 @@ function togglePin(item) {
   persist();
   updateFavCount();
   applyFilters(item);
+  if (showFavoritesOnly) {
+    computeFavoritesLayout();
+    renderAll();
+  }
 }
 
 favoritesTabBtn.addEventListener('click', () => {
   showFavoritesOnly = !showFavoritesOnly;
   favoritesTabBtn.classList.toggle('active', showFavoritesOnly);
   for (const item of mediaItems.values()) applyFilters(item);
+  if (showFavoritesOnly) computeFavoritesLayout();
+  renderAll();
 });
 
 // ---------------------------------------------------------------------
@@ -550,6 +697,10 @@ favoritesTabBtn.addEventListener('click', () => {
 searchInput.addEventListener('input', () => {
   searchQuery = searchInput.value.trim().toLowerCase();
   for (const item of mediaItems.values()) applyFilters(item);
+  if (showFavoritesOnly) {
+    computeFavoritesLayout();
+    renderAll();
+  }
 });
 
 function applyFilters(item) {
