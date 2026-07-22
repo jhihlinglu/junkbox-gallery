@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Junkbox Gallery</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header id="header">
+    <div class="header-left">
+      <button id="pick-folder-btn" type="button">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M10 4H2v16h20V6H12z"/></svg>
+        選擇資料夾
+      </button>
+      <!-- fallback for browsers without File System Access API -->
+      <input id="folder-input" type="file" webkitdirectory multiple hidden />
+      <span id="media-count" class="count">0 個媒體</span>
+    </div>
+
+    <div class="header-center">
+      <input id="search-input" type="search" placeholder="搜尋檔名…" />
+      <select id="sort-select">
+        <option value="">排序…</option>
+        <option value="name">檔名</option>
+        <option value="date">修改時間</option>
+        <option value="random">隨機</option>
+      </select>
+    </div>
+
+    <div class="header-right">
+      <button id="favorites-tab-btn" type="button" class="toggle-btn">
+        ♥ <span id="favorites-count">0</span>
+      </button>
+      <button id="dark-toggle-btn" type="button" class="icon-btn" aria-label="切換深色模式">🌙</button>
+    </div>
+  </header>
+
+  <main id="gallery" aria-live="polite">
+    <p id="empty-message">選擇資料夾以載入圖片與影片</p>
+  </main>
+
+  <!-- item template -->
+  <template id="item-template">
+    <div class="item" draggable="false">
+      <div class="media-wrap"></div>
+      <div class="item-footer">
+        <span class="item-name"></span>
+      </div>
+      <button class="pin-btn" type="button" aria-label="收藏">♡</button>
+      <div class="resize-handle" aria-hidden="true"></div>
+    </div>
+  </template>
+
+  <!-- lightbox -->
+  <div id="lightbox" hidden>
+    <button id="lightbox-close" type="button" aria-label="關閉">✕</button>
+    <div id="lightbox-content"></div>
+  </div>
+
+  <script src="script.js"></script>
+</body>
+</html>
